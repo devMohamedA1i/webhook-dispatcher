@@ -4,12 +4,37 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import time
+from urllib.parse import urlparse
 
 import httpx
 
 
+def _validate_target_url(url: str) -> str:
+    raw = str(url)
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("control characters are not allowed in webhook URL")
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"invalid webhook URL: {url}")
+    if parsed.username or parsed.password:
+        raise ValueError("webhook URLs must not contain embedded credentials")
+    return raw
+
+
+def _clean_header_value(value) -> str:
+    text = str(value)
+    if any(ch in text for ch in ("\r", "\n", "\x00")):
+        raise ValueError("control characters are not allowed in webhook headers")
+    return text
+
+
 def sign_payload(secret, body, timestamp=None):
+    if not secret:
+        raise ValueError("webhook secret must not be empty")
+    if isinstance(timestamp, bool):
+        raise ValueError("invalid timestamp")
     ts = str(int(time.time()) if timestamp is None else int(timestamp))
     message = f"{ts}.".encode() + body
     signature = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
@@ -17,15 +42,22 @@ def sign_payload(secret, body, timestamp=None):
 
 
 def verify_signature(secret, body, timestamp, signature, tolerance=300, now=None):
+    if not secret or not isinstance(signature, str) or not signature:
+        return False
+    if timestamp is None or isinstance(timestamp, bool):
+        return False
     now = time.time() if now is None else float(now)
+    tolerance_val = float(tolerance)
+    if not math.isfinite(now) or not math.isfinite(tolerance_val) or tolerance_val < 0:
+        return False
     try:
         ts = int(timestamp)
     except (TypeError, ValueError):
         return False
-    if abs(now - ts) > tolerance:
+    if abs(now - ts) > tolerance_val:
         return False
     _, expected = sign_payload(secret, body, ts)
-    return hmac.compare_digest(expected, signature or "")
+    return hmac.compare_digest(expected, signature)
 
 
 def compute_backoff(attempt, base_seconds=1.0, max_seconds=60.0):
@@ -36,6 +68,8 @@ class WebhookDispatcher:
     def __init__(
         self, store, secret, transport=None, timeout=10.0, base_backoff=1.0, max_backoff=60.0
     ):
+        if not secret:
+            raise ValueError("webhook secret must not be empty")
         self.store = store
         self.secret = secret
         self.transport = transport
@@ -47,7 +81,9 @@ class WebhookDispatcher:
         now = time.time() if now is None else float(now)
         due = self.store.due(limit=limit, now=now)
         results = []
-        async with httpx.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
+        async with httpx.AsyncClient(
+            transport=self.transport, timeout=self.timeout, follow_redirects=False
+        ) as client:
             for delivery in due:
                 result = await self._deliver(client, delivery, now)
                 results.append(result)
@@ -56,19 +92,20 @@ class WebhookDispatcher:
     async def _deliver(self, client, delivery, now):
         body = delivery["payload"].encode()
         timestamp, signature = sign_payload(self.secret, body, int(now))
-        headers = {
-            "content-type": "application/json",
-            "x-webhook-event": delivery["event"],
-            "x-webhook-id": str(delivery["id"]),
-            "x-webhook-timestamp": timestamp,
-            "x-webhook-signature": signature,
-        }
         attempts_after = int(delivery["attempts"]) + 1
         try:
-            response = await client.post(delivery["url"], content=body, headers=headers)
+            target_url = _validate_target_url(delivery["url"])
+            headers = {
+                "content-type": "application/json",
+                "x-webhook-event": _clean_header_value(delivery["event"]),
+                "x-webhook-id": _clean_header_value(delivery["id"]),
+                "x-webhook-timestamp": timestamp,
+                "x-webhook-signature": signature,
+            }
+            response = await client.post(target_url, content=body, headers=headers)
             status_code = response.status_code
             error = "" if status_code < 400 else f"HTTP {status_code}"
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             status_code = None
             error = str(exc)
         if status_code is not None and status_code < 400:
